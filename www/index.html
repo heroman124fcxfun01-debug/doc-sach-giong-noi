@@ -125,14 +125,25 @@ button:focus-visible,select:focus-visible,input:focus-visible,textarea:focus-vis
     </div>
     <div id="vieBox" hidden>
       <label>Địa chỉ máy chủ VieNeu
-        <input type="url" id="server" placeholder="http://192.168.1.10:8000" inputmode="url" autocapitalize="off">
+        <input type="url" id="server" placeholder="http://127.0.0.1:8000" inputmode="url" autocapitalize="off">
       </label>
-      <label>Mã giọng (không bắt buộc)
-        <input type="text" id="vieVoice" placeholder="Để trống để dùng giọng mặc định" autocapitalize="off">
+      <label>Giọng đọc VieNeu
+        <select id="vieVoice"><option value="">Giọng mặc định</option></select>
       </label>
       <div class="row">
         <button class="btn" id="testBtn">Thử kết nối</button>
+        <button class="btn" id="refreshVoices">Tải danh sách giọng</button>
         <span class="note" id="testRes"></span>
+      </div>
+      <label>Nhân bản giọng của bạn: tên giọng
+        <input type="text" id="cloneName" placeholder="Ví dụ: Giọng của tôi" maxlength="40">
+      </label>
+      <label>File ghi âm mẫu (3 đến 8 giây, đọc rõ, ít ồn)
+        <input type="file" id="cloneFile" accept="audio/*">
+      </label>
+      <div class="row">
+        <button class="btn primary" id="cloneBtn">Nhân bản giọng</button>
+        <span class="note" id="cloneRes"></span>
       </div>
     </div>
     <label>Hẹn giờ tắt
@@ -187,7 +198,7 @@ button:focus-visible,select:focus-visible,input:focus-visible,textarea:focus-vis
     del(k) { try { localStorage.removeItem(k); } catch (e) {} }
   };
   let lib = LS.get('dsgn.lib', []);              // [{id,title,added,len,ch,si}]
-  let cfg = Object.assign({ engine: 'system', rate: 1, voiceURI: '', server: '', vieVoice: '', font: 19 }, LS.get('dsgn.cfg', {}));
+  let cfg = Object.assign({ engine: 'system', rate: 1, voiceURI: '', server: 'http://127.0.0.1:8000', vieVoice: '', font: 19 }, LS.get('dsgn.cfg', {}));
   const saveLib = () => LS.set('dsgn.lib', lib);
   const saveCfg = () => LS.set('dsgn.cfg', cfg);
 
@@ -420,7 +431,7 @@ button:focus-visible,select:focus-visible,input:focus-visible,textarea:focus-vis
     $('#rate').value = cfg.rate; $('#rateVal').textContent = Number(cfg.rate).toFixed(1) + 'x';
   }
   $('#setBtn').onclick = () => { $('#setPanel').hidden = !$('#setPanel').hidden; };
-  $('#engine').onchange = e => { cfg.engine = e.target.value; saveCfg(); syncSettings(); if (playing) speak(); };
+  $('#engine').onchange = e => { cfg.engine = e.target.value; saveCfg(); syncSettings(); if (cfg.engine === 'vieneu') loadVoices(); if (playing) speak(); };
   $('#voice').onchange = e => { cfg.voiceURI = e.target.value; saveCfg(); if (playing) speak(); };
   $('#server').onchange = e => { cfg.server = e.target.value; saveCfg(); clearCache(); };
   $('#vieVoice').onchange = e => { cfg.vieVoice = e.target.value; saveCfg(); clearCache(); };
@@ -435,6 +446,50 @@ button:focus-visible,select:focus-visible,input:focus-visible,textarea:focus-vis
       const r = await fetch(base() + '/health'); out.textContent = r.ok ? 'Kết nối được.' : 'Máy chủ báo lỗi ' + r.status;
     } catch (e) { out.textContent = 'Không kết nối được. Kiểm tra địa chỉ và mạng.'; }
   };
+  async function loadVoices() {
+    const sel = $('#vieVoice');
+    try {
+      const r = await fetch(base() + '/voices');
+      if (!r.ok) throw new Error('lỗi ' + r.status);
+      const list = await r.json();
+      sel.innerHTML = '<option value="">Giọng mặc định</option>' + list.map(v => `<option value="${esc(v.id)}">${esc(v.label || v.id)}</option>`).join('');
+      if (cfg.vieVoice && ![...sel.options].some(o => o.value === cfg.vieVoice)) sel.add(new Option(cfg.vieVoice, cfg.vieVoice));
+      sel.value = cfg.vieVoice || '';
+      return true;
+    } catch (e) { return false; }
+  }
+  $('#refreshVoices').onclick = async () => { toast((await loadVoices()) ? 'Đã tải danh sách giọng.' : 'Không kết nối được máy chủ giọng nói.'); };
+
+  // Đổi file ghi âm bất kỳ (m4a, mp3, wav...) thành WAV mono, tối đa 8 giây
+  async function toWav(file) {
+    const ctx = new (window.AudioContext || window.webkitAudioContext)();
+    const buf = await ctx.decodeAudioData(await file.arrayBuffer());
+    ctx.close();
+    const sr = buf.sampleRate, n = Math.min(buf.length, Math.floor(sr * 8));
+    if (n < sr * 2) throw new Error('đoạn ghi âm quá ngắn, cần 3 đến 8 giây');
+    const mono = new Float32Array(n), ch = buf.numberOfChannels;
+    for (let c = 0; c < ch; c++) { const d = buf.getChannelData(c); for (let i = 0; i < n; i++) mono[i] += d[i] / ch; }
+    const out = new DataView(new ArrayBuffer(44 + n * 2));
+    const w = (o, s) => { for (let i = 0; i < s.length; i++) out.setUint8(o + i, s.charCodeAt(i)); };
+    w(0, 'RIFF'); out.setUint32(4, 36 + n * 2, true); w(8, 'WAVE'); w(12, 'fmt '); out.setUint32(16, 16, true);
+    out.setUint16(20, 1, true); out.setUint16(22, 1, true); out.setUint32(24, sr, true); out.setUint32(28, sr * 2, true);
+    out.setUint16(32, 2, true); out.setUint16(34, 16, true); w(36, 'data'); out.setUint32(40, n * 2, true);
+    for (let i = 0; i < n; i++) out.setInt16(44 + i * 2, Math.max(-1, Math.min(1, mono[i])) * 0x7fff, true);
+    return new Blob([out], { type: 'audio/wav' });
+  }
+  $('#cloneBtn').onclick = async () => {
+    const name = $('#cloneName').value.trim(), f = $('#cloneFile').files[0], out = $('#cloneRes');
+    if (!name || !f) { out.textContent = 'Nhập tên giọng và chọn file ghi âm.'; return; }
+    out.textContent = 'Đang nhân bản giọng...';
+    try {
+      const wav = await toWav(f);
+      const r = await fetch(base() + '/voices/clone?name=' + encodeURIComponent(name), { method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: wav });
+      if (!r.ok) { let m = 'lỗi ' + r.status; try { m = (await r.json()).detail || m; } catch (e) {} throw new Error(m); }
+      cfg.vieVoice = name; saveCfg(); clearCache(); await loadVoices();
+      out.textContent = 'Đã lưu giọng “' + name + '” và đang chọn giọng này.';
+    } catch (e) { out.textContent = 'Không nhân bản được: ' + e.message; }
+  };
+
   $('#sleep').onchange = e => {
     clearTimeout(sleepTimer); const m = parseInt(e.target.value, 10);
     if (m) { sleepTimer = setTimeout(() => { pause(); toast('Hết giờ hẹn, đã dừng đọc.'); $('#sleep').value = '0'; }, m * 60000); toast(`Sẽ dừng sau ${m} phút.`); }

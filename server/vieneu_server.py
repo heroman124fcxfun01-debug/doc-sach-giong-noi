@@ -1,42 +1,35 @@
-"""Máy chủ cầu nối: nhận văn bản từ ứng dụng, trả về file WAV do VieNeu-TTS tạo.
+"""Máy chủ VieNeu-TTS v3 Turbo chạy offline ngay trên điện thoại (Termux) hoặc máy tính.
 
-Chạy:
-    pip install -r requirements.txt
-    python vieneu_server.py
+Ứng dụng đọc sách gọi vào máy chủ này qua http://127.0.0.1:8000.
 
-Ứng dụng gọi:
-    GET  /health            -> {"ok": true}
-    GET  /voices            -> danh sách giọng có sẵn
-    POST /tts {"text": "...", "voice": "<id hoặc null>"} -> audio/wav
+    GET    /health                       -> {"ok": true}
+    GET    /voices                       -> [{"id": "...", "label": "..."}]  (giọng có sẵn + giọng đã nhân bản)
+    POST   /voices/clone?name=Ten        body = file âm thanh mẫu 3-8 giây (wav)  -> lưu giọng mới
+    POST   /tts  {"text": "...", "voice": "<tên giọng hoặc null>"}  -> audio/wav
 
-Mặc định tải model về chạy trên máy này. Nếu bạn đã dựng server VieNeu bằng Docker,
-đặt biến môi trường để chỉ dùng chế độ remote:
-    VIENEU_API_BASE=http://IP:23333/v1  VIENEU_MODEL=pnnbao-ump/VieNeu-TTS
+Lần chạy đầu thư viện tải model từ Hugging Face (cần mạng một lần, khoảng 0,5 GB).
+Sau đó chạy hoàn toàn offline. Biến môi trường:
+    VIENEU_PRECISION=int8   (chỉ nên dùng nếu CPU hỗ trợ VNNI; điện thoại thường dùng mặc định)
+    PORT=8000
 """
 import os
+import re
 import tempfile
 import threading
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
 from starlette.background import BackgroundTask
 from vieneu import Vieneu
 
-api_base = os.environ.get("VIENEU_API_BASE")
-if api_base:
-    tts = Vieneu(
-        mode="remote",
-        api_base=api_base,
-        model_name=os.environ.get("VIENEU_MODEL", "pnnbao-ump/VieNeu-TTS"),
-    )
-else:
-    tts = Vieneu()
+precision = os.environ.get("VIENEU_PRECISION")
+tts = Vieneu(precision=precision) if precision else Vieneu()
 
 lock = threading.Lock()  # model chỉ xử lý một yêu cầu mỗi lần
 
-app = FastAPI(title="VieNeu TTS bridge")
+app = FastAPI(title="VieNeu TTS v3 Turbo")
 app.add_middleware(
     CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"]
 )
@@ -47,6 +40,18 @@ class TTSRequest(BaseModel):
     voice: str | None = None
 
 
+def run_infer(text, voice):
+    if not voice:
+        return tts.infer(text=text)
+    try:
+        return tts.infer(text=text, voice=voice)
+    except Exception as first:
+        getter = getattr(tts, "get_preset_voice", None)
+        if getter is None:
+            raise first
+        return tts.infer(text=text, voice=getter(voice))
+
+
 @app.get("/health")
 def health():
     return {"ok": True}
@@ -54,7 +59,29 @@ def health():
 
 @app.get("/voices")
 def voices():
-    return [{"description": d, "id": i} for d, i in tts.list_preset_voices()]
+    return [{"id": vid, "label": label} for label, vid in tts.list_preset_voices()]
+
+
+@app.post("/voices/clone")
+async def clone(request: Request, name: str):
+    name = re.sub(r"\s+", " ", name).strip()
+    if not name or len(name) > 40:
+        raise HTTPException(400, "Tên giọng không hợp lệ (1-40 ký tự)")
+    data = await request.body()
+    if len(data) < 2000:
+        raise HTTPException(400, "File âm thanh mẫu quá ngắn hoặc trống")
+    fd, path = tempfile.mkstemp(suffix=".wav")
+    os.close(fd)
+    try:
+        with open(path, "wb") as f:
+            f.write(data)
+        with lock:
+            tts.add_voice(name, path)
+    except Exception as exc:
+        raise HTTPException(500, f"Không nhân bản được giọng: {exc}")
+    finally:
+        os.remove(path)
+    return {"ok": True, "name": name}
 
 
 @app.post("/tts")
@@ -68,10 +95,7 @@ def synth(req: TTSRequest):
     os.close(fd)
     try:
         with lock:
-            if req.voice:
-                audio = tts.infer(text=text, voice=tts.get_preset_voice(req.voice))
-            else:
-                audio = tts.infer(text=text)
+            audio = run_infer(text, req.voice)
             tts.save(audio, path)
     except Exception as exc:
         os.remove(path)
@@ -84,4 +108,4 @@ def synth(req: TTSRequest):
 if __name__ == "__main__":
     import uvicorn
 
-    uvicorn.run(app, host="0.0.0.0", port=int(os.environ.get("PORT", "8000")))
+    uvicorn.run(app, host="127.0.0.1", port=int(os.environ.get("PORT", "8000")))
