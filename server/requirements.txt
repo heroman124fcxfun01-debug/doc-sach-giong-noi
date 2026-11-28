@@ -1,0 +1,3 @@
+vieneu
+fastapi
+uvicorn

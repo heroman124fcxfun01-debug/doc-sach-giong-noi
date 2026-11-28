@@ -1,0 +1,12 @@
+{
+  "appId": "vn.docsach.giongnoi",
+  "appName": "Đọc Sách Giọng Nói",
+  "webDir": "www",
+  "server": {
+    "androidScheme": "https",
+    "cleartext": true
+  },
+  "android": {
+    "allowMixedContent": true
+  }
+}
